@@ -4,7 +4,7 @@
 //! - [`bar_start`]: the last whole bar at or before a position.
 //! - [`chase_frames`]: the chase's offset and end margin at a sample rate.
 //! - [`TimedMidi`]: a short MIDI event at a frame relative to the loop start.
-//! - [`Transport`]: the transport a block's request line carries, and its `blockFlags` transport bits (`BF_*`).
+//! - [`Transport`]: the transport a block's request line carries, and its block-flag transport bits (`BF_*`).
 //!
 //! Every function is pure and callback-safe (no allocation, lock or syscall); each one the callback reaches is
 //! `#[inline]`, so a caller in another crate inlines it as it did when the code lived beside it.
@@ -51,7 +51,7 @@ pub fn chase_frames(sample_rate: f64) -> (u64, u64) {
     (d, e.floor() as u64)
 }
 
-/// What the request line's transport needs from the graph beyond frames (the bridge layout's request line, D2).
+/// What the request line's transport needs from the graph beyond frames (the bridge layout's request line).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Tempo {
@@ -105,7 +105,7 @@ pub fn bar_start(ppq: f64, origin: f64, bar: f64) -> f64 {
     origin + ((ppq - origin) / bar).floor() * bar
 }
 
-/// `blockFlags`: the transport bits (playing, looping, recording, the two validity bits), plus reset and discontinuity.
+/// The block flags: transport bits (playing, looping, recording, the two validity bits), plus reset and discontinuity.
 pub const BF_PLAYING: u32 = 1 << 0;
 /// The transport loops.
 pub const BF_LOOPING: u32 = 1 << 1;
@@ -290,16 +290,16 @@ mod clock_tests {
     }
 
     /// A regression check: `barStartPpq` across the meter-7-8 change (2 bars of 4/4, then
-    /// 7/8 bars of 3.5 qn; the plan's change frame is the J15 block start `F0 = jsRound(8 qn × fpb)`), at every 7/8 bar
+    /// 7/8 bars of 3.5 qn; the plan's change frame is the block start Fc = jsRound(8 qn × fpb)), at every 7/8 bar
     /// start for 8 bars, the frame before it and mid-bar, against a hand computation in integers. The tempo a Bridge
-    /// reads is `ScheduleClock::tempo_at`'s: 4/4 with origin 0 before `F0`, 7/8 with origin **8 qn** (the musical
+    /// reads is the schedule clock's: 4/4 with origin 0 before Fc, 7/8 with origin **8 qn** (the musical
     /// position, from the plan's bar numbers) from it. So the bar starts are the meter's own, `8 + 3.5 k`,
     /// bit for bit, and bar k begins at the musical grid's first frame `ceil((8 + 3.5 k) · 60 · sr / bpm)`:
     /// - 120 bpm at 44.1 kHz (the golden meter-7-8): every boundary a whole frame;
     /// - 93.5 bpm at 44.1 kHz: off-integer frames (8 qn = 226,395.72 frames, a 7/8 bar = 99,048.128). The earlier
-    ///   frame origin (`F0`'s ppq, 8.0000098 qn) put 3 of these 9 boundaries one frame late; the quarter-note origin
+    ///   frame origin (Fc's ppq, 8.0000098 qn) put 3 of these 9 boundaries one frame late; the quarter-note origin
     ///   puts none.
-    /// - a change frame rounded DOWN (here 120 bpm at 44.1 kHz shifted by a constructed F0 − 1): the change frame's
+    /// - a change frame rounded DOWN (here 120 bpm at 44.1 kHz shifted by a constructed Fc − 1): the change frame's
     ///   ppq is under the origin, and the bar start is the origin (the downbeat the plan starts there).
     #[test]
     fn the_bar_start_across_meter_7_8_against_a_hand_computation() {
@@ -346,12 +346,12 @@ mod clock_tests {
                 }
             }
         }
-        // 120 bpm, 44.1 kHz: F0 = 176,400.
+        // 120 bpm, 44.1 kHz: Fc = 176,400.
         case(240, 44_100, 176_400);
-        // 93.5 bpm, 44.1 kHz: F0 = jsRound(226,395.72) = 226,396.
+        // 93.5 bpm, 44.1 kHz: Fc = jsRound(226,395.72) = 226,396.
         assert_eq!((8.0f64 * 60.0 * 44_100.0 / 93.5).round(), 226_396.0);
         case(187, 44_100, 226_396);
-        // A change frame rounded down (F0 one frame before the musical 8 qn): at F0 the bar start is the origin.
+        // A change frame rounded down (Fc one frame before the musical 8 qn): at Fc the bar start is the origin.
         let t = Transport::at(
             176_399,
             0,

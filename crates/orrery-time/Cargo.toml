@@ -14,7 +14,7 @@ publish.workspace = true
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_chase_offset_zero)"] }
 
-# The crate's running example (S4): `cargo run -p orrery-time --example transport`; `test = true`, so `cargo test` runs it too.
+# The crate's running example: `cargo run -p orrery-time --example transport`; `test = true`, so `cargo test` runs it too.
 [[example]]
 name = "transport"
 test = true

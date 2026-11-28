@@ -2,7 +2,7 @@
 //! `examples/*.rs`, which `cargo test` builds (and runs, for an example declared with `test = true`). Change the
 //! example, then paste it into the README; this test fails until the two agree. The README starts with its image.
 #![forbid(unsafe_code)]
-// A test of the README, never on a realtime thread: a crate's realtime clippy list (its clippy.toml) does not bind it.
+// A test of the README, never on a realtime thread: a crate's realtime clippy list does not bind it.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::path::Path;
