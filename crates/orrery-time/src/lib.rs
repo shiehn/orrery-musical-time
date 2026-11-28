@@ -1,0 +1,384 @@
+//! `orrery-time`: the musical clock's pure arithmetic, shared by every crate that turns frames into musical time.
+//!
+//! - [`Tempo`]: the tempo and meter a clock runs at, and where its bar grid starts.
+//! - [`bar_start`]: the last whole bar at or before a position.
+//! - [`chase_frames`]: the chase's offset and end margin at a sample rate.
+//! - [`TimedMidi`]: a short MIDI event at a frame relative to the loop start.
+//! - [`Transport`]: the transport a block's request line carries, and its `blockFlags` transport bits (`BF_*`).
+//!
+//! Every function is pure and callback-safe (no allocation, lock or syscall); each one the callback reaches is
+//! `#[inline]`, so a caller in another crate inlines it as it did when the code lived beside it.
+#![deny(missing_docs)]
+#![forbid(unsafe_code)]
+#![deny(clippy::print_stderr, clippy::print_stdout)]
+
+/// A timed MIDI event of a bridged instrument, at a frame relative to the loop start (or frame 0 without a loop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TimedMidi {
+    /// The event's frame.
+    pub frame: u64,
+    /// The three MIDI bytes (status, data 1, data 2).
+    pub bytes: [u8; 3],
+}
+
+impl TimedMidi {
+    /// A value of these fields. The struct is `#[non_exhaustive]`: a field added later is optional and starts
+    /// at its default here.
+    #[inline]
+    pub fn new(frame: u64, bytes: [u8; 3]) -> TimedMidi {
+        TimedMidi { frame, bytes }
+    }
+}
+
+/// *(rules 1 and 3)* `(d, eps)` at `sample_rate`: the chase's offset `d = round(0.0001 × rate)` (integer
+/// rounding, half to even: 4 frames at 44.1 kHz, 5 at 48 kHz) and the end margin,
+/// `end - P > 0.0001 × rate` as an integer test (`end - P > floor(0.0001 × rate)`).
+#[inline]
+pub fn chase_frames(sample_rate: f64) -> (u64, u64) {
+    let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+        sample_rate
+    } else {
+        48_000.0
+    };
+    let e = 0.0001 * sr;
+    // Mutation `mutant_chase_offset_zero`: the chase at the piece's first frame.
+    let d = if cfg!(mutant_chase_offset_zero) {
+        0
+    } else {
+        e.round_ties_even() as u64
+    };
+    (d, e.floor() as u64)
+}
+
+/// What the request line's transport needs from the graph beyond frames (the bridge layout's request line, D2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Tempo {
+    /// Beats (quarter notes) per minute.
+    pub bpm: f64,
+    /// The time signature's numerator.
+    pub numerator: u16,
+    /// The time signature's denominator.
+    pub denominator: u16,
+    /// The quarter note where this meter's bar grid starts: 0 for a constant meter; for a clock with a meter map
+    /// (an arrangement's clock) the musical position of the meter change in force (the whole bars of the
+    /// meters before it), so the bar start counts whole bars of this meter from where it began, not from 0, and not
+    /// from the rounded change frame. In-process only: it is never written to the region.
+    pub bar_origin_ppq: f64,
+}
+
+impl Tempo {
+    /// A value of these fields. The struct is `#[non_exhaustive]`: a field added later is optional and starts
+    /// at its default here.
+    #[inline]
+    pub fn new(bpm: f64, numerator: u16, denominator: u16, bar_origin_ppq: f64) -> Tempo {
+        Tempo {
+            bpm,
+            numerator,
+            denominator,
+            bar_origin_ppq,
+        }
+    }
+}
+
+impl Default for Tempo {
+    /// 120 bpm, 4/4: the transport a host sees before any tempo is set.
+    fn default() -> Tempo {
+        Tempo {
+            bpm: 120.0,
+            numerator: 4,
+            denominator: 4,
+            bar_origin_ppq: 0.0,
+        }
+    }
+}
+
+/// The last whole bar at or before `ppq`, bars of `bar` quarter notes counted from `origin`. With `origin` 0 it is
+/// `floor(ppq / bar) × bar` bit for bit (`0 + x` is `x` for every `x ≥ 0`).
+#[inline]
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(a > b)` is the NaN-aware test, as written.
+pub fn bar_start(ppq: f64, origin: f64, bar: f64) -> f64 {
+    if !(ppq > origin) {
+        return origin;
+    }
+    origin + ((ppq - origin) / bar).floor() * bar
+}
+
+/// `blockFlags`: the transport bits (playing, looping, recording, the two validity bits), plus reset and discontinuity.
+pub const BF_PLAYING: u32 = 1 << 0;
+/// The transport loops.
+pub const BF_LOOPING: u32 = 1 << 1;
+/// The transport records (never set by the graph today).
+pub const BF_RECORDING: u32 = 1 << 2;
+/// The loop points (`loop_start_ppq`, `loop_end_ppq`) are valid.
+pub const BF_LOOP_POINTS_VALID: u32 = 1 << 3;
+/// The bar start (`bar_start_ppq`) is valid.
+pub const BF_BAR_START_VALID: u32 = 1 << 4;
+
+/// The request line's transport for a block whose first frame is at clock position `pos` (the
+/// chain's clock). Pure; the callback calls it once per publish (no allocation, no syscall; `floor` is one
+/// instruction on arm64).
+///
+/// - The position is the clock's: with a loop it is wrapped into `[0, loop_frames)` (the frame the graph's events
+///   use), so `ppq`, `timeSeconds` and `timeSamples` jump back at the loop end as a looping DAW's play head does.
+/// - `ppq` = seconds × bpm / 60 (quarter notes; a constant tempo per schedule).
+/// - The loop points are [0, loop length) in quarter notes, valid only while looping (`BF_LOOP_POINTS_VALID`).
+/// - The bar start is the last whole bar at or before `ppq`, a bar being `numerator × 4 / denominator` quarter notes,
+///   counted from the meter's own origin (`tempo.bar_origin_ppq`; 0 for a constant meter, so `floor(ppq / bar) × bar`
+///   exactly as before) (`BF_BAR_START_VALID`). A position before the origin takes the origin: the plan's change
+///   frame is `jsRound` of the musical position, so the change can start up to half a frame before its quarter note
+///   (that frame is already the new meter's downbeat), and a looped clock's wrap (no meter-mapped clock has one).
+/// - Not provided by the graph (written 0 / clear): `recording` (the host application has no record path yet) and the output host
+///   time (the IOProc's `inOutputTime` is not plumbed into the graph yet).
+/// - Bit 0 *playing* follows the clock (`playing`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Transport {
+    /// The `BF_*` bits.
+    pub flags: u32,
+    /// The time signature: the numerator in the low 16 bits, the denominator in the high 16.
+    pub time_sig: u32,
+    /// The position in quarter notes.
+    pub ppq: f64,
+    /// Beats (quarter notes) per minute.
+    pub bpm: f64,
+    /// The position in seconds.
+    pub time_seconds: f64,
+    /// The position in frames.
+    pub time_samples: u64,
+    /// The loop start in quarter notes (valid with `BF_LOOP_POINTS_VALID`).
+    pub loop_start_ppq: f64,
+    /// The loop end in quarter notes (valid with `BF_LOOP_POINTS_VALID`).
+    pub loop_end_ppq: f64,
+    /// The start of the current bar in quarter notes (valid with `BF_BAR_START_VALID`).
+    pub bar_start_ppq: f64,
+    /// The output's host time (0: not provided by the graph yet).
+    pub output_host_time: u64,
+}
+
+impl Transport {
+    /// [`Transport::at_ranged`] with no loop start (a loop, if any, from 0).
+    #[inline]
+    pub fn at(
+        pos: u64,
+        loop_frames: u64,
+        sample_rate: f64,
+        tempo: Tempo,
+        playing: bool,
+    ) -> Transport {
+        Transport::at_ranged(pos, 0, loop_frames, sample_rate, tempo, playing)
+    }
+
+    /// The transport of a clock looping `[loop_start, loop_frames)`: the position wrapped as the clock wraps
+    /// (a position before the start stays, rolling in), the loop points `[loop_start, loop_frames)` in quarter notes
+    /// (the request line's existing `loopStartPpq` / `loopEndPpq`: no ABI change). At a loop start of
+    /// 0 it is today's, bit for bit.
+    #[inline]
+    pub fn at_ranged(
+        pos: u64,
+        loop_start: u64,
+        loop_frames: u64,
+        sample_rate: f64,
+        tempo: Tempo,
+        playing: bool,
+    ) -> Transport {
+        let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
+        let bpm = if tempo.bpm.is_finite() && tempo.bpm > 0.0 {
+            tempo.bpm
+        } else {
+            120.0
+        };
+        let num = tempo.numerator.max(1);
+        let den = tempo.denominator.max(1);
+        let start = if loop_start < loop_frames {
+            loop_start
+        } else {
+            0
+        };
+        let pos = if loop_frames > 0 && pos >= loop_frames {
+            start + (pos - start) % (loop_frames - start)
+        } else {
+            pos
+        };
+        let secs = pos as f64 / sr;
+        let ppq = secs * bpm / 60.0;
+        let bar = f64::from(num) * 4.0 / f64::from(den);
+        let origin = if tempo.bar_origin_ppq.is_finite() {
+            tempo.bar_origin_ppq
+        } else {
+            0.0
+        };
+        let mut flags = BF_BAR_START_VALID;
+        if playing {
+            flags |= BF_PLAYING;
+        }
+        let (mut ls, mut le) = (0.0, 0.0);
+        if loop_frames > 0 {
+            flags |= BF_LOOPING | BF_LOOP_POINTS_VALID;
+            ls = if start == 0 {
+                0.0
+            } else {
+                start as f64 / sr * bpm / 60.0
+            };
+            le = loop_frames as f64 / sr * bpm / 60.0;
+        }
+        Transport {
+            flags,
+            time_sig: u32::from(num) | u32::from(den) << 16,
+            ppq,
+            bpm,
+            time_seconds: secs,
+            time_samples: pos,
+            loop_start_ppq: ls,
+            loop_end_ppq: le,
+            bar_start_ppq: bar_start(ppq, origin, bar),
+            output_host_time: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    //! The request line and the events from the chain's clock.
+    use super::*;
+
+    /// After a meter change off the new meter's bar grid (2 bars of 4/4 = 8 qn, then 7/8 bars of
+    /// 3.5 qn), the bar start counts 7/8 bars from the change, not from 0; with no origin it is the old arithmetic.
+    #[test]
+    fn the_bar_start_counts_bars_from_the_meter_change() {
+        let sr = 44_100.0;
+        let t78 = Tempo {
+            bpm: 120.0,
+            numerator: 7,
+            denominator: 8,
+            bar_origin_ppq: 8.0,
+        };
+        let at = |frame: u64| Transport::at(frame, 0, sr, t78, true).bar_start_ppq;
+        assert_eq!(at(176_400), 8.0, "the change is a downbeat");
+        assert_eq!(at(176_400 + 1), 8.0);
+        assert_eq!(
+            at(176_400 + 77_175 - 1),
+            8.0,
+            "just before the next 7/8 bar (3.5 qn = 77,175 frames)"
+        );
+        assert_eq!(at(176_400 + 77_175), 11.5);
+        assert_eq!(at(176_400 + 3 * 77_175 + 10), 18.5);
+        // The old arithmetic (bars of 3.5 from 0) put the change mid-bar: floor(8 / 3.5) x 3.5 = 7.
+        let mut from0 = t78;
+        from0.bar_origin_ppq = 0.0;
+        assert_eq!(
+            Transport::at(176_400, 0, sr, from0, true).bar_start_ppq,
+            7.0
+        );
+        // A constant meter: unchanged, bit for bit, at every frame tried.
+        for f in [
+            0u64, 1, 22_049, 22_050, 88_199, 88_200, 1_234_567, 99_999_999,
+        ] {
+            let t = Transport::at(f, 0, sr, Tempo::default(), true);
+            assert_eq!(
+                t.bar_start_ppq.to_bits(),
+                ((t.ppq / 4.0).floor() * 4.0).to_bits()
+            );
+        }
+        // Before the origin (not reachable on a mapped clock): the origin.
+        assert_eq!(at(0), 8.0);
+    }
+
+    /// A regression check: `barStartPpq` across the meter-7-8 change (2 bars of 4/4, then
+    /// 7/8 bars of 3.5 qn; the plan's change frame is the J15 block start `F0 = jsRound(8 qn × fpb)`), at every 7/8 bar
+    /// start for 8 bars, the frame before it and mid-bar, against a hand computation in integers. The tempo a Bridge
+    /// reads is `ScheduleClock::tempo_at`'s: 4/4 with origin 0 before `F0`, 7/8 with origin **8 qn** (the musical
+    /// position, from the plan's bar numbers) from it. So the bar starts are the meter's own, `8 + 3.5 k`,
+    /// bit for bit, and bar k begins at the musical grid's first frame `ceil((8 + 3.5 k) · 60 · sr / bpm)`:
+    /// - 120 bpm at 44.1 kHz (the golden meter-7-8): every boundary a whole frame;
+    /// - 93.5 bpm at 44.1 kHz: off-integer frames (8 qn = 226,395.72 frames, a 7/8 bar = 99,048.128). The earlier
+    ///   frame origin (`F0`'s ppq, 8.0000098 qn) put 3 of these 9 boundaries one frame late; the quarter-note origin
+    ///   puts none.
+    /// - a change frame rounded DOWN (here 120 bpm at 44.1 kHz shifted by a constructed F0 − 1): the change frame's
+    ///   ppq is under the origin, and the bar start is the origin (the downbeat the plan starts there).
+    #[test]
+    fn the_bar_start_across_meter_7_8_against_a_hand_computation() {
+        fn case(bpm2: u64, sr: u64, f0: u64) {
+            let (bpm, srf) = (bpm2 as f64 / 2.0, sr as f64);
+            let tempo_at = |f: u64| {
+                if f < f0 {
+                    Tempo {
+                        bpm,
+                        numerator: 4,
+                        denominator: 4,
+                        bar_origin_ppq: 0.0,
+                    }
+                } else {
+                    Tempo {
+                        bpm,
+                        numerator: 7,
+                        denominator: 8,
+                        bar_origin_ppq: 8.0,
+                    }
+                }
+            };
+            let at = |f: u64| Transport::at(f, 0, srf, tempo_at(f), true);
+            // The musical grid's first frame of bar k: ceil((8 + 3.5 k) · 60 · sr / bpm), bpm = bpm2 / 2.
+            let musical = |k: u64| ((16 + 7 * k) * 60 * sr).div_ceil(bpm2);
+            for k in 0..=8u64 {
+                let fk = musical(k).max(f0);
+                let want = 8.0 + k as f64 * 3.5;
+                let t = at(fk);
+                assert_eq!(t.time_sig, 7 | 8 << 16, "bar {k}");
+                assert_eq!(t.bar_start_ppq, want, "bar {k} at its first frame {fk}");
+                assert_eq!(
+                    at(fk + 1000).bar_start_ppq,
+                    want,
+                    "bar {k}, 1,000 frames in"
+                );
+                let before = at(fk - 1);
+                if k == 0 {
+                    // The last 4/4 bar (bar 2, from 4 qn).
+                    assert_eq!(before.bar_start_ppq, 4.0);
+                    assert_eq!(before.time_sig, 4 | 4 << 16);
+                } else {
+                    assert_eq!(before.bar_start_ppq, want - 3.5, "the frame before bar {k}");
+                }
+            }
+        }
+        // 120 bpm, 44.1 kHz: F0 = 176,400.
+        case(240, 44_100, 176_400);
+        // 93.5 bpm, 44.1 kHz: F0 = jsRound(226,395.72) = 226,396.
+        assert_eq!((8.0f64 * 60.0 * 44_100.0 / 93.5).round(), 226_396.0);
+        case(187, 44_100, 226_396);
+        // A change frame rounded down (F0 one frame before the musical 8 qn): at F0 the bar start is the origin.
+        let t = Transport::at(
+            176_399,
+            0,
+            44_100.0,
+            Tempo {
+                bpm: 120.0,
+                numerator: 7,
+                denominator: 8,
+                bar_origin_ppq: 8.0,
+            },
+            true,
+        );
+        assert!(t.ppq < 8.0);
+        assert_eq!(t.bar_start_ppq, 8.0);
+    }
+
+    #[test]
+    fn the_playing_bit_follows_the_clock() {
+        let t = Transport::at(100, 0, 48_000.0, Tempo::default(), true);
+        assert_ne!(t.flags & BF_PLAYING, 0);
+        let s = Transport::at(100, 0, 48_000.0, Tempo::default(), false);
+        assert_eq!(s.flags & BF_PLAYING, 0);
+        assert_eq!((s.time_samples, s.ppq), (t.time_samples, t.ppq));
+        // The position is the clock's, wrapped into its loop.
+        assert_eq!(
+            Transport::at(130, 100, 48_000.0, Tempo::default(), true).time_samples,
+            30
+        );
+    }
+}

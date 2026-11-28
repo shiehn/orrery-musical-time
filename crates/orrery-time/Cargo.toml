@@ -1,0 +1,20 @@
+[package]
+name = "orrery-time"
+description = "The musical clock's pure arithmetic: tempo and meter, the bar start, the chase offsets, and a MIDI event timed against the loop start; no dependencies, no unsafe code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+# src/lib.rs `chase_frames`: --cfg mutant_chase_offset_zero (the chase at the piece's first frame) fails
+# the host application's chase tests (end to end, and the visit's offset test). Apply via RUSTFLAGS in a separate target
+# dir. Never in a normal build.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_chase_offset_zero)"] }
+
+# The crate's running example (S4): `cargo run -p orrery-time --example transport`; `test = true`, so `cargo test` runs it too.
+[[example]]
+name = "transport"
+test = true

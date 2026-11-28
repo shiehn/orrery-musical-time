@@ -4,12 +4,14 @@
 
 **Musical time: tempo and meter, transports, bar, beat and sample maths, timed MIDI.**
 
-Orrery is the component that turns sample frames into musical time and back, and is part of **Signals & Sorcery**,
-an ecosystem of Rust audio components for building high-performance audio applications and DAWs.
+Orrery is the component that turns sample frames into musical time and back, and is part of
+**Signals & Sorcery**, an ecosystem of Rust audio building blocks for building high-performance audio applications
+and DAWs ([signalsandsorcery.com](https://signalsandsorcery.com),
+[Orrery's page](https://signalsandsorcery.com/components/orrery-musical-time/)).
 
-**Status: In preparation: the code is being made ready for its first public release.** The core arithmetic
-described under "What exists today" is written and tested in another repository, under a working crate name. The
-parts under "What is planned" are not written yet. Names and signatures may change before the first release.
+The arithmetic described under "What exists today" is in this repository, as the crate
+[`orrery-time`](crates/orrery-time/README.md). The parts under "What is planned" are not written yet. The crate is
+not yet published to crates.io, and names and signatures may still change before its first release.
 
 **Documentation:** [signalsandsorcery.com/components/orrery-musical-time](https://signalsandsorcery.com/components/orrery-musical-time/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -54,42 +56,70 @@ default instead of producing NaN.
 - **Quantisation helpers**: the next bar, beat or grid line after a position, for launching clips and scenes in time.
 - **Richer events**: longer MIDI messages and MIDI 2.0 style per-note data, without forcing every user to pay for them.
 
-## How it is used
+## The crate
+
+| Crate | What it holds |
+|---|---|
+| [`orrery-time`](crates/orrery-time/README.md) | `Tempo`, `Transport` (with its `BF_*` flag bits), `bar_start`, `chase_frames` and `TimedMidi`: pure functions and plain data, no dependencies, no unsafe code |
+
+## Quick start
+
+The crate is not on crates.io yet: add it as a git dependency on this repository (`orrery-time`, no features).
+
+The crate's running example, where a looping 7/8 clock at 120 bpm stands at the start of a few 512-frame blocks:
 
 ```rust
-// Illustrative sketch: the shape of today's types under their planned public names, not final.
-use orrery::{Tempo, Transport};
+//! A block's transport: where a looping 7/8 clock at 120 bpm stands at the start of each 512-frame block, as a plugin
+//! host writes it for the plugin (quarter notes, seconds, the bar start and the transport bits), and the chase offsets
+//! at 48 kHz. Run it with `cargo run -p orrery-time --example transport`.
+use orrery_time::{
+    BF_BAR_START_VALID, BF_LOOPING, BF_PLAYING, Tempo, Transport, bar_start, chase_frames,
+};
 
-let tempo = Tempo { bpm: 128.0, numerator: 4, denominator: 4, bar_origin_ppq: 0.0 };
-let sample_rate = 48_000.0;
+const SAMPLE_RATE: f64 = 48_000.0;
+const BLOCK: u64 = 512;
 
-// The transport for a block starting at frame 96_000, looping over the first 8 bars, while playing.
-let loop_frames = (8.0 * 4.0 * 60.0 / 128.0 * sample_rate) as u64;
-let t = Transport::at(96_000, loop_frames, sample_rate, tempo, true);
+fn main() {
+    let tempo = Tempo::new(120.0, 7, 8, 0.0);
+    // Two bars of 7/8 (3.5 quarter notes each) at 120 bpm: 7 quarter notes, 3.5 s, 168,000 frames.
+    let loop_frames = (7.0 * 60.0 / tempo.bpm * SAMPLE_RATE) as u64;
+    let mut out = Vec::new();
+    for block in [0, 1, 100, 328, 329] {
+        let pos = block * BLOCK;
+        let t = Transport::at(pos, loop_frames, SAMPLE_RATE, tempo, true);
+        assert_eq!(
+            t.flags & (BF_PLAYING | BF_LOOPING | BF_BAR_START_VALID),
+            BF_PLAYING | BF_LOOPING | BF_BAR_START_VALID
+        );
+        // The bar start is the last whole 3.5-quarter-note bar at or before the position.
+        assert_eq!(t.bar_start_ppq, bar_start(t.ppq, 0.0, 3.5));
+        out.push(format!(
+            "block {block:>3}: frame {:>6}  ppq {:>8.4}  {:>7.4} s  bar starts at ppq {}",
+            t.time_samples, t.ppq, t.time_seconds, t.bar_start_ppq
+        ));
+    }
+    let (offset, margin) = chase_frames(SAMPLE_RATE);
+    out.push(format!(
+        "chase at {SAMPLE_RATE} Hz: offset {offset} frames, end margin {margin} frames"
+    ));
+    for l in out {
+        println!("{l}");
+    }
+}
 
-assert!(t.is_playing());
-println!("quarter note {:.3}, bar starts at {:.3}", t.ppq, t.bar_start_ppq);
+#[test]
+fn the_example_runs() {
+    main();
+}
+```
+
+```sh
+cargo run -p orrery-time --example transport
 ```
 
 A plugin host passes the same `Transport` to a plugin. A sequencer uses it to decide which events fall in the block.
-A metronome uses `bar_start` to find the downbeat.
-
-The planned tempo map will look like this:
-
-```rust
-// Illustrative sketch: planned, not written yet.
-use orrery::{TempoMap, MeterMap};
-
-let mut tempo = TempoMap::constant(120.0);
-tempo.insert_step(Bars(17), 140.0);
-tempo.insert_ramp(Bars(33)..Bars(41), 140.0, 90.0);
-
-let ppq = tempo.frame_to_ppq(frame, sample_rate);
-let back = tempo.ppq_to_frame(ppq, sample_rate);
-
-let meter = MeterMap::new(4, 4).with_change(Bars(25), 7, 8);
-let pos = meter.bar_beat_tick(ppq, 960);   // for a display: 25.3.480
-```
+A metronome uses `bar_start` to find the downbeat. The structs are `#[non_exhaustive]`: build them with
+`Tempo::new`, `Transport::at` (or `Transport::at_ranged`, for a loop that starts after frame 0) and `TimedMidi::new`.
 
 ## Design principles
 
@@ -103,6 +133,11 @@ let pos = meter.bar_beat_tick(ppq, 960);   // for a display: 25.3.480
 - **Headless.** It knows nothing about displays; the bar, beat and tick output is data for one.
 - **Portable.** Pure Rust, so it builds anywhere Rust does: macOS, Windows and Linux. It's a natural fit for
   WebAssembly and Web Audio players, and a `no_std` build is a later exploration.
+
+## Platform support
+
+Pure Rust with no dependencies, so it builds wherever Rust does. It is exercised daily on macOS (Apple silicon);
+Windows and Linux are in progress across Signals & Sorcery.
 
 ## How it fits
 
@@ -160,6 +195,19 @@ Signal flow          Leyline
 Sound and devices    Cantrips, Scriptorium, Aethergate, Summoner
 The floor            Runecraft, Orrery
 ```
+
+## Related repositories
+
+The three code repositories of Signals & Sorcery today, each with its own crates:
+
+- [Runecraft](https://signalsandsorcery.com/components/runecraft-audio-core/) (`runecraft-audio-core`): shared
+  contracts, realtime safety, process isolation and realtime-safe logging.
+- [Orrery](https://signalsandsorcery.com/components/orrery-musical-time/) (`orrery-musical-time`): musical time.
+- [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) (`summoner-plugin-host`): out-of-process
+  VST3 and Audio Unit plugin hosting.
+
+Every component, with its repository, is in the table above and on the
+[components index](https://signalsandsorcery.com/components/).
 
 ## Licence
 

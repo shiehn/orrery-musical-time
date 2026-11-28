@@ -1,0 +1,55 @@
+# The public API of orrery-time (tools/public-api.py; rustdoc JSON format_version 61, target aarch64-apple-darwin).
+# Regenerate: tools/public-api.py gen orrery-time; check: tools/public-api.py check.
+#[non_exhaustive] pub struct orrery_time::Tempo
+#[non_exhaustive] pub struct orrery_time::TimedMidi
+#[non_exhaustive] pub struct orrery_time::Transport
+impl core::clone::Clone for orrery_time::Tempo
+impl core::clone::Clone for orrery_time::TimedMidi
+impl core::clone::Clone for orrery_time::Transport
+impl core::clone::TrivialClone for orrery_time::Tempo
+impl core::clone::TrivialClone for orrery_time::TimedMidi
+impl core::clone::TrivialClone for orrery_time::Transport
+impl core::cmp::Eq for orrery_time::TimedMidi
+impl core::cmp::PartialEq for orrery_time::Tempo
+impl core::cmp::PartialEq for orrery_time::TimedMidi
+impl core::cmp::PartialEq for orrery_time::Transport
+impl core::default::Default for orrery_time::Tempo
+impl core::fmt::Debug for orrery_time::Tempo
+impl core::fmt::Debug for orrery_time::TimedMidi
+impl core::fmt::Debug for orrery_time::Transport
+impl core::marker::Copy for orrery_time::Tempo
+impl core::marker::Copy for orrery_time::TimedMidi
+impl core::marker::Copy for orrery_time::Transport
+impl core::marker::Send for orrery_time::Tempo
+impl core::marker::Send for orrery_time::TimedMidi
+impl core::marker::Send for orrery_time::Transport
+impl core::marker::Sync for orrery_time::Tempo
+impl core::marker::Sync for orrery_time::TimedMidi
+impl core::marker::Sync for orrery_time::Transport
+pub const orrery_time::BF_BAR_START_VALID: u32 = _
+pub const orrery_time::BF_LOOPING: u32 = _
+pub const orrery_time::BF_LOOP_POINTS_VALID: u32 = _
+pub const orrery_time::BF_PLAYING: u32 = _
+pub const orrery_time::BF_RECORDING: u32 = _
+pub field orrery_time::Tempo::bar_origin_ppq: f64
+pub field orrery_time::Tempo::bpm: f64
+pub field orrery_time::Tempo::denominator: u16
+pub field orrery_time::Tempo::numerator: u16
+pub field orrery_time::TimedMidi::bytes: [u8; 3]
+pub field orrery_time::TimedMidi::frame: u64
+pub field orrery_time::Transport::bar_start_ppq: f64
+pub field orrery_time::Transport::bpm: f64
+pub field orrery_time::Transport::flags: u32
+pub field orrery_time::Transport::loop_end_ppq: f64
+pub field orrery_time::Transport::loop_start_ppq: f64
+pub field orrery_time::Transport::output_host_time: u64
+pub field orrery_time::Transport::ppq: f64
+pub field orrery_time::Transport::time_samples: u64
+pub field orrery_time::Transport::time_seconds: f64
+pub field orrery_time::Transport::time_sig: u32
+pub fn orrery_time::Tempo::new(bpm: f64, numerator: u16, denominator: u16, bar_origin_ppq: f64) -> orrery_time::Tempo
+pub fn orrery_time::TimedMidi::new(frame: u64, bytes: [u8; 3]) -> orrery_time::TimedMidi
+pub fn orrery_time::Transport::at(pos: u64, loop_frames: u64, sample_rate: f64, tempo: orrery_time::Tempo, playing: bool) -> orrery_time::Transport
+pub fn orrery_time::Transport::at_ranged(pos: u64, loop_start: u64, loop_frames: u64, sample_rate: f64, tempo: orrery_time::Tempo, playing: bool) -> orrery_time::Transport
+pub fn orrery_time::bar_start(ppq: f64, origin: f64, bar: f64) -> f64
+pub fn orrery_time::chase_frames(sample_rate: f64) -> (u64, u64)
