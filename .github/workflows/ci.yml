@@ -47,3 +47,4 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo check --workspace --all-targets --locked
+      - run: cargo test -p orrery-time --locked --no-fail-fast -- --test-threads 2

@@ -2,6 +2,10 @@
 
 Orrery is pre-1.0: a minor release may change the public API. Each such change is listed here.
 
+## 0.4.0
+
+No change in the crate: the version follows Runecraft and Summoner 0.4. CI now runs the tests on Windows too.
+
 ## 0.3.0
 
 No change in the crate: the version follows Runecraft and Summoner 0.3.
