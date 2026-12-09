@@ -36,19 +36,39 @@ impl TimedMidi {
 /// `end - P > 0.0001 × rate` as an integer test (`end - P > floor(0.0001 × rate)`).
 #[inline]
 pub fn chase_frames(sample_rate: f64) -> (u64, u64) {
-    let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+    let r = if finite_positive(sample_rate) {
         sample_rate
     } else {
-        48_000.0
+        DEFAULT_RATE
     };
-    let e = 0.0001 * sr;
+    let x = CHASE_LEAD_SECONDS * r;
     // Mutation `mutant_chase_offset_zero`: the chase at the piece's first frame.
     let d = if cfg!(mutant_chase_offset_zero) {
         0
     } else {
-        e.round_ties_even() as u64
+        x.round_ties_even() as u64
     };
-    (d, e.floor() as u64)
+    let eps = x.floor() as u64;
+    (d, eps)
+}
+
+/// The chase's lead: 0.0001 s.
+const CHASE_LEAD_SECONDS: f64 = 0.0001;
+/// The tempo used when none is given, or when a tempo is unusable.
+const DEFAULT_BPM: f64 = 120.0;
+/// The sample rate used when the rate is unusable.
+const DEFAULT_RATE: f64 = 48_000.0;
+
+/// True for a finite value above zero.
+#[inline]
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
+/// Quarter notes per bar for a meter: `num × 4 / den`.
+#[inline]
+fn quarters_per_bar(numerator: f64, denominator: f64) -> f64 {
+    numerator * 4.0 / denominator
 }
 
 /// What the request line's transport needs from the graph beyond frames (the bridge layout's request line).
@@ -86,7 +106,7 @@ impl Default for Tempo {
     /// 120 bpm, 4/4: the transport a host sees before any tempo is set.
     fn default() -> Tempo {
         Tempo {
-            bpm: 120.0,
+            bpm: DEFAULT_BPM,
             numerator: 4,
             denominator: 4,
             bar_origin_ppq: 0.0,
@@ -183,60 +203,71 @@ impl Transport {
         tempo: Tempo,
         playing: bool,
     ) -> Transport {
-        let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+        // Fallbacks for an unusable rate, tempo or meter.
+        let rate = if finite_positive(sample_rate) {
             sample_rate
         } else {
-            48_000.0
+            DEFAULT_RATE
         };
-        let bpm = if tempo.bpm.is_finite() && tempo.bpm > 0.0 {
+        let bpm = if finite_positive(tempo.bpm) {
             tempo.bpm
         } else {
-            120.0
+            DEFAULT_BPM
         };
         let num = tempo.numerator.max(1);
         let den = tempo.denominator.max(1);
-        let start = if loop_start < loop_frames {
-            loop_start
-        } else {
-            0
-        };
-        let pos = if loop_frames > 0 && pos >= loop_frames {
-            start + (pos - start) % (loop_frames - start)
+
+        // The loop range: [start, end), with end = loop_frames.
+        let has_loop = loop_frames > 0;
+        let end = loop_frames;
+        let start = if loop_start < end { loop_start } else { 0 };
+
+        // Wrap a position at or past the end. A position before the start stays.
+        let pos = if has_loop && pos >= end {
+            start + (pos - start) % (end - start)
         } else {
             pos
         };
-        let secs = pos as f64 / sr;
-        let ppq = secs * bpm / 60.0;
-        let bar = f64::from(num) * 4.0 / f64::from(den);
+
+        // Quarter notes are (pos / rate) × bpm / 60, evaluated left to right.
+        let time_seconds = pos as f64 / rate;
+        let ppq = time_seconds * bpm / 60.0;
+
         let origin = if tempo.bar_origin_ppq.is_finite() {
             tempo.bar_origin_ppq
         } else {
             0.0
         };
+        let bar = quarters_per_bar(f64::from(num), f64::from(den));
+        let bar_start_ppq = bar_start(ppq, origin, bar);
+
+        let (loop_start_ppq, loop_end_ppq) = if has_loop {
+            (
+                start as f64 / rate * bpm / 60.0,
+                loop_frames as f64 / rate * bpm / 60.0,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
         let mut flags = BF_BAR_START_VALID;
         if playing {
             flags |= BF_PLAYING;
         }
-        let (mut ls, mut le) = (0.0, 0.0);
-        if loop_frames > 0 {
+        if has_loop {
             flags |= BF_LOOPING | BF_LOOP_POINTS_VALID;
-            ls = if start == 0 {
-                0.0
-            } else {
-                start as f64 / sr * bpm / 60.0
-            };
-            le = loop_frames as f64 / sr * bpm / 60.0;
         }
+
         Transport {
             flags,
-            time_sig: u32::from(num) | u32::from(den) << 16,
+            time_sig: u32::from(num) | (u32::from(den) << 16),
             ppq,
             bpm,
-            time_seconds: secs,
+            time_seconds,
             time_samples: pos,
-            loop_start_ppq: ls,
-            loop_end_ppq: le,
-            bar_start_ppq: bar_start(ppq, origin, bar),
+            loop_start_ppq,
+            loop_end_ppq,
+            bar_start_ppq,
             output_host_time: 0,
         }
     }
