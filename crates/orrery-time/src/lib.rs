@@ -5,12 +5,23 @@
 //! - [`chase_frames`]: the chase's offset and end margin at a sample rate.
 //! - [`TimedMidi`]: a short MIDI event at a frame relative to the loop start.
 //! - [`Transport`]: the transport a block's request line carries, and its block-flag transport bits (`BF_*`).
+//! - [`TempoMap`]: integer musical time ([`Ticks`] at [`PPQ`] per quarter note) and a tempo and meter map from
+//!   ticks to output frames ([`Frame`]), exact on every target.
 //!
-//! Every function is pure and callback-safe (no allocation, lock or syscall); each one the callback reaches is
-//! `#[inline]`, so a caller in another crate inlines it as it did when the code lived beside it.
+//! Every function is pure and callback-safe (no allocation, lock or syscall), except [`TempoMap::new`], which
+//! allocates and is called off the audio thread. Each one the callback reaches is `#[inline]`, so a caller in
+//! another crate inlines it as it did when the code lived beside it.
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stderr, clippy::print_stdout)]
+
+mod map;
+
+pub use map::{
+    Frame, Grid, MAX_DENOMINATOR, MAX_MILLI_BPM, MAX_SAMPLE_RATE, MAX_TICKS, MIN_MILLI_BPM,
+    MeterChange, PPQ, TempoChange, TempoMap, Ticks, TimeError, milli_bpm, ppq_to_ticks,
+    ppq_to_ticks_exact, ticks_to_ppq,
+};
 
 /// A timed MIDI event of a bridged instrument, at a frame relative to the loop start (or frame 0 without a loop).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

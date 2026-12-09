@@ -18,3 +18,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_chase_offset_zero)"
 [[example]]
 name = "transport"
 test = true
+
+# The tempo map example, shown in the README; `test = true`, so `cargo test` runs it too.
+[[example]]
+name = "tempo_map"
+test = true

@@ -99,10 +99,73 @@ cargo run -p orrery-time --example transport
 
 `cargo test` runs the same example as a test.
 
+## Integer time and the tempo map
+
+Musical positions are integer `Ticks` at `PPQ = 26_880` per quarter note. That makes these whole ticks:
+- binary note values down to a 1/1024 note;
+- their triplets, quintuplets and septuplets;
+- one tick of each MIDI resolution 96, 192, 240, 384, 480 and 960.
+
+A `TempoMap` holds tempo pieces and meter changes. Each tempo is a whole number of thousandths of a bpm, so every
+conversion is an exact rational. You build the map once, off the audio thread; after that it is read-only and
+`Send + Sync`.
+
+**The five contract functions:**
+- **`sample_rate()`** is never zero.
+- **`frame_at(t)`** follows the reference rule: `Fᵢ + ⌈(t − tᵢ) · fs · 60 000 / (mᵢ · PPQ)⌉` within piece i. Each
+  piece is anchored at the rounded frame of its first tick. Frames always round up, never to nearest.
+- **`tick_at_or_after(f)`** is the least tick whose frame is at least `f`. So `frame_at(t) ≥ f` exactly when
+  `t ≥ tick_at_or_after(f)`.
+- **`next_tempo_change(after)`** is the next piece start strictly after `after`, counting tick 0 and equal tempos.
+- **`next_grid(after, grid)`** is the next beat, bar or `n`-bar boundary strictly after `after`. Each meter's grid is
+  counted from its own change, and every change is a boundary.
+
+**Cost.** Each lookup is a binary search plus at most two 64-bit divisions, and allocates nothing.
+
+**Range.** Positions run up to `MAX_TICKS = 2⁵⁰`, sample rates from 1 to 768 000 Hz, and tempos from 1 to 999 bpm.
+Past the horizon, results saturate.
+
+```rust
+//! A tempo map: 120 bpm in 4/4, then 90 bpm in 7/8 from bar 3, at 48 kHz, and where its ticks, frames, tempo
+//! changes and bars fall. Run it with `cargo run -p orrery-time --example tempo_map`.
+use orrery_time::{Grid, MeterChange, PPQ, TempoChange, TempoMap};
+use std::num::NonZeroU32;
+
+fn main() {
+    // 120 bpm in 4/4, then 90 bpm in 7/8 from bar 3.
+    let bar = 4 * PPQ;
+    let map = TempoMap::new(
+        48_000,
+        &[
+            TempoChange::new(0, 120_000),
+            TempoChange::from_bpm(2 * bar, 90.0),
+        ],
+        &[MeterChange::new(0, 4, 4), MeterChange::new(2 * bar, 7, 8)],
+    )
+    .expect("a valid map");
+
+    assert_eq!(map.frame_at(PPQ), 24_000); // one quarter note at 120 bpm, 48 kHz
+    assert_eq!(map.frame_at(2 * bar), 192_000); // two bars
+    assert_eq!(map.tick_at_or_after(24_000), PPQ - 1); // ⌈26 879 × 25/28⌉ is already 24 000
+    assert_eq!(map.next_tempo_change(0), Some(2 * bar));
+    assert_eq!(map.next_grid(2 * bar, Grid::Bar), 2 * bar + 7 * PPQ / 2); // one 7/8 bar
+    assert_eq!(
+        map.next_grid(-1, Grid::Bars(NonZeroU32::new(2).unwrap())),
+        0
+    );
+}
+```
+
+
+**Converting a float position.** `ppq_to_ticks` converts an `f64` quarter-note position to the nearest tick, ties to
+even, and `ticks_to_ppq` converts back. Within the range, the round trip is exact.
+
 ## Realtime and safety
 
 - Every function is pure and safe to call from the audio callback: no allocation, no lock, no system call. The
   functions a callback reaches are `#[inline]`, so a caller in another crate pays nothing for the crate boundary.
+  The one exception is building a `TempoMap`, which allocates its two lists: build it off the audio thread. Its
+  lookups allocate nothing.
 - Inputs are defended: a non-finite or non-positive sample rate falls back to 48 kHz, a bad tempo to 120 bpm, a zero
   numerator or denominator to 1, and a non-finite bar origin to 0, instead of producing NaN.
 - `#![forbid(unsafe_code)]`, and no dependencies.
@@ -114,8 +177,7 @@ Windows and Linux are in progress across the ecosystem.
 
 ## Planned
 
-A tempo map (steps and ramps, frame to quarter note and back), a meter map with bar, beat and tick positions for
-display, many named transports on one timeline, a clock trait with a fake clock for tests, quantisation helpers, and
+Tempo ramps in the map, bar, beat and tick positions for display, many named transports on one timeline, a clock trait with a fake clock for tests, quantisation helpers, and
 richer MIDI events. None of these exist yet.
 
 ## Licence

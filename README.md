@@ -39,28 +39,31 @@ and a full DAW engine can all share.
   that note again so it sounds. Orrery gives the small offset and end margin at a sample rate that make the chased
   note start cleanly and skip notes about to end.
 - **`TimedMidi`**: a short MIDI message at a frame relative to the loop start.
+- **Integer ticks and `TempoMap`**: musical positions as whole ticks at 26 880 per quarter note, and a tempo and meter
+  map built once and then read-only. It converts ticks to frames and back exactly, with integer arithmetic that gives
+  the same frames on every target, and finds the next tempo change and the next beat, bar or `n`-bar boundary.
 
-Every function is pure and safe to call from the audio callback: no allocation, no lock, no system call. The hot
+Every function is pure and safe to call from the audio callback: no allocation, no lock, no system call (building a
+`TempoMap` allocates, so do that off the audio thread). The hot
 functions are `#[inline]` so callers in other crates pay nothing for the crate boundary. The crate has no
 dependencies and no unsafe code. Inputs are defended: a non-finite or zero sample rate or tempo falls back to a sane
 default instead of producing NaN.
 
 ### What is planned
 
-- **A tempo map**: a sorted list of tempo points (steps first, then ramps), with frame to quarter-note conversion in
-  both directions.
-- **A meter map**: time signature changes at bar positions, and bar, beat and tick positions for display.
+- **Tempo ramps** in the map.
+- **Display positions**: bar, beat and tick positions for showing a position to a person.
 - **Many named transports** on one timeline, each with its own play state, position and loop range, for apps that run
   several clocks at once (two decks, a clip launcher beside an arrangement, a looper).
 - **A clock trait** with a real host clock and a fake clock for tests.
-- **Quantisation helpers**: the next bar, beat or grid line after a position, for launching clips and scenes in time.
+- **More quantisation helpers**, beyond the map's next beat, bar and `n`-bar boundary.
 - **Richer events**: longer MIDI messages and MIDI 2.0 style per-note data, without forcing every user to pay for them.
 
 ## The crate
 
 | Crate | What it holds |
 |---|---|
-| [`orrery-time`](crates/orrery-time/README.md) | `Tempo`, `Transport` (with its `BF_*` flag bits), `bar_start`, `chase_frames` and `TimedMidi`: pure functions and plain data, no dependencies, no unsafe code |
+| [`orrery-time`](crates/orrery-time/README.md) | `Tempo`, `Transport` (with its `BF_*` flag bits), `bar_start`, `chase_frames`, `TimedMidi`, and integer `Ticks` with `TempoMap`: pure functions and plain data, no dependencies, no unsafe code |
 
 ## Quick start
 

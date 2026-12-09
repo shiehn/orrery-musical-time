@@ -1,0 +1,701 @@
+//! Integer musical time and a tempo and meter map: [`Ticks`] at [`PPQ`] per quarter note, [`Frame`]s at a sample
+//! rate, and [`TempoMap`], which converts between them exactly.
+//!
+//! Every conversion is integer arithmetic, so a map gives bit-identical frames on every target.
+
+use core::fmt;
+use core::num::NonZeroU32;
+
+/// A musical position in ticks of `1 / PPQ` quarter note. A map holds positions in `0 ..= MAX_TICKS`.
+pub type Ticks = i64;
+
+/// The output sample counter.
+pub type Frame = u64;
+
+/// Ticks per quarter note: 960 × 28 = 2⁸ · 3 · 5 · 7.
+///
+/// Binary divisions down to a 1/1024 note (105 ticks) and their triplets, quintuplets and septuplets are whole
+/// ticks. One tick of each MIDI resolution 96, 192, 240, 384, 480 and 960 is a whole number of these ticks.
+pub const PPQ: Ticks = 26_880;
+
+/// The largest position a map holds: 2⁵⁰ ticks (about 4.2 · 10¹⁰ quarter notes).
+pub const MAX_TICKS: Ticks = 1 << 50;
+
+/// The largest sample rate a map accepts, in hertz.
+pub const MAX_SAMPLE_RATE: u32 = 768_000;
+
+/// The slowest tempo a map accepts: 1 bpm, in thousandths of a bpm.
+pub const MIN_MILLI_BPM: u32 = 1_000;
+
+/// The fastest tempo a map accepts: 999 bpm, in thousandths of a bpm.
+pub const MAX_MILLI_BPM: u32 = 999_000;
+
+/// The largest meter denominator a map accepts. Every power of two up to it makes a beat a whole number of ticks.
+pub const MAX_DENOMINATOR: u16 = 1_024;
+
+/// `PPQ` as the scale factor of [`ppq_to_ticks`].
+const PPQ_SCALE: u32 = PPQ as u32;
+
+/// `60 000 / PPQ` in lowest terms is `RATE_FACTOR / TEMPO_FACTOR` (both sides divided by their gcd, 480).
+const RATE_FACTOR: u64 = 125;
+/// See [`RATE_FACTOR`].
+const TEMPO_FACTOR: u64 = 56;
+
+/// The largest magnitude [`scale_round`] reports; anything at or above it is out of range for every caller.
+const SCALED_LIMIT: u64 = 1 << 60;
+
+// ---- conversions ------------------------------------------------------------------------------------------------
+
+/// `t / PPQ` quarter notes as an `f64`, correctly rounded (one exact cast and one IEEE 754 division for
+/// `|t| ≤ 2⁵³`).
+///
+/// The result is exact when `t` is a multiple of 105, that is, when `t / PPQ` is a multiple of 1/256. Otherwise it
+/// is the nearest `f64`. For `|t| ≤ MAX_TICKS`, `ppq_to_ticks(ticks_to_ppq(t)) == Ok(t)`.
+#[inline]
+pub fn ticks_to_ppq(t: Ticks) -> f64 {
+    t as f64 / PPQ as f64
+}
+
+/// The tick nearest to `q` quarter notes, ties to even (as `chase_frames` rounds).
+///
+/// It is computed exactly from the float's bits, never as `(q * 26_880.0).round()`, whose product can round
+/// first. It refuses a NaN or infinite `q` with [`TimeError::NotFinite`]. It refuses a result beyond
+/// `±MAX_TICKS` with [`TimeError::PositionOutOfRange`], which carries the rounded tick saturated to the `i64` range.
+#[inline]
+pub fn ppq_to_ticks(q: f64) -> Result<Ticks, TimeError> {
+    let scaled = scale_round(q, PPQ_SCALE).ok_or(TimeError::NotFinite)?;
+    signed_ticks(scaled)
+}
+
+/// `Some(t)` only when `q · PPQ` is exactly the integer `t` and `|t| ≤ MAX_TICKS`.
+#[inline]
+pub fn ppq_to_ticks_exact(q: f64) -> Option<Ticks> {
+    let scaled = scale_round(q, PPQ_SCALE)?;
+    if scaled.exact {
+        signed_ticks(scaled).ok()
+    } else {
+        None
+    }
+}
+
+/// `bpm` in thousandths of a beat per minute, rounded to nearest with ties to even, computed exactly.
+///
+/// A NaN, zero or negative `bpm` gives 0, and a value too large for `u32` (or infinite) gives `u32::MAX`. A map
+/// refuses both when it is built, so the map's constructor is the only place a bad tempo is reported.
+///
+/// A Standard MIDI File tempo, in microseconds per quarter note, usually loses a little here. For example,
+/// 461 538 µs is 130.000 13 bpm and becomes 130 000. A map holds thousandths of a bpm only.
+#[inline]
+pub fn milli_bpm(bpm: f64) -> u32 {
+    if bpm.is_nan() || bpm <= 0.0 {
+        return 0;
+    }
+    match scale_round(bpm, 1_000) {
+        Some(Scaled {
+            magnitude: Some(v), ..
+        }) => u32::try_from(v).unwrap_or(u32::MAX),
+        _ => u32::MAX,
+    }
+}
+
+/// `|x| × scale`, rounded to the nearest integer with ties to even, computed exactly.
+#[derive(Clone, Copy)]
+struct Scaled {
+    /// The sign bit of `x`.
+    negative: bool,
+    /// The rounded magnitude, or `None` when it is at least [`SCALED_LIMIT`].
+    magnitude: Option<u64>,
+    /// No rounding took place.
+    exact: bool,
+}
+
+/// [`Scaled`] for a finite `x`; `None` for NaN or ±∞.
+///
+/// The method writes `x = ±m · 2ᵉ` with `m < 2⁵³`, so `|x| · scale = (m · scale) · 2ᵉ`. Then `m · scale < 2⁶⁸` (as
+/// `scale < 2¹⁵`). The function shifts it left, or shifts it right with half-to-even rounding, in `u128`.
+fn scale_round(x: f64, scale: u32) -> Option<Scaled> {
+    if !x.is_finite() {
+        return None;
+    }
+    let bits = x.to_bits();
+    let negative = bits >> 63 == 1;
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (m, e) = if exponent_bits == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), exponent_bits - 1075)
+    };
+    let n = u128::from(m) * u128::from(scale);
+    let (value, exact) = if n == 0 {
+        (0u128, true)
+    } else if e >= 0 {
+        if e >= 60 {
+            // n ≥ 1, so the value is at least 2⁶⁰.
+            return Some(Scaled {
+                negative,
+                magnitude: None,
+                exact: true,
+            });
+        }
+        // n < 2⁶⁸ and e ≤ 59: below 2¹²⁷.
+        (n << e, true)
+    } else {
+        let s = e.unsigned_abs();
+        if s >= 100 {
+            // n / 2ˢ < 2⁻³², which rounds to 0.
+            (0, false)
+        } else {
+            let q = n >> s;
+            let rem = n & ((1u128 << s) - 1);
+            let half = 1u128 << (s - 1);
+            let up = rem > half || (rem == half && q & 1 == 1);
+            (q + u128::from(up), rem == 0)
+        }
+    };
+    let magnitude = u64::try_from(value).ok().filter(|v| *v < SCALED_LIMIT);
+    Some(Scaled {
+        negative,
+        magnitude,
+        exact,
+    })
+}
+
+/// A signed tick within `±MAX_TICKS`, or the out-of-range error with the value saturated to `i64`.
+fn signed_ticks(s: Scaled) -> Result<Ticks, TimeError> {
+    let signed = |v: i64| if s.negative { -v } else { v };
+    match s.magnitude {
+        // v ≤ MAX_TICKS < 2⁶³.
+        Some(v) if v <= MAX_TICKS as u64 => Ok(signed(v as i64)),
+        // v < 2⁶⁰ < 2⁶³.
+        Some(v) => Err(TimeError::PositionOutOfRange(signed(v as i64))),
+        None => Err(TimeError::PositionOutOfRange(if s.negative {
+            i64::MIN
+        } else {
+            i64::MAX
+        })),
+    }
+}
+
+// ---- map input --------------------------------------------------------------------------------------------------
+
+/// A tempo piece: from `at` until the next piece, the tempo is held at `milli_bpm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TempoChange {
+    /// The piece's first tick.
+    pub at: Ticks,
+    /// The tempo in thousandths of a quarter-note beat per minute (`MIN_MILLI_BPM ..= MAX_MILLI_BPM`).
+    pub milli_bpm: u32,
+}
+
+impl TempoChange {
+    /// A value of these fields. The struct is `#[non_exhaustive]`: a field added later (a ramp, for example) is
+    /// optional and starts at its default here.
+    #[inline]
+    pub fn new(at: Ticks, milli_bpm: u32) -> TempoChange {
+        TempoChange { at, milli_bpm }
+    }
+
+    /// A piece at `at` with a float tempo, rounded to thousandths by [`milli_bpm`].
+    #[inline]
+    pub fn from_bpm(at: Ticks, bpm: f64) -> TempoChange {
+        TempoChange::new(at, milli_bpm(bpm))
+    }
+}
+
+/// A meter change: from `at`, bars of `numerator` notes of `1 / denominator`, counted from `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MeterChange {
+    /// The change's tick: bar 0 of its own grid.
+    pub at: Ticks,
+    /// Beats per bar, at least 1.
+    pub numerator: u16,
+    /// The note value of a beat: a power of two, `1 ..= MAX_DENOMINATOR`.
+    pub denominator: u16,
+}
+
+impl MeterChange {
+    /// A value of these fields. The struct is `#[non_exhaustive]`: a field added later is optional and starts
+    /// at its default here.
+    #[inline]
+    pub fn new(at: Ticks, numerator: u16, denominator: u16) -> MeterChange {
+        MeterChange {
+            at,
+            numerator,
+            denominator,
+        }
+    }
+}
+
+/// A grid for [`TempoMap::next_grid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Grid {
+    /// One note of the meter's denominator.
+    Beat,
+    /// One bar of the meter.
+    Bar,
+    /// `n` bars of the meter, counted from the meter change in effect.
+    Bars(NonZeroU32),
+}
+
+// ---- the map ----------------------------------------------------------------------------------------------------
+
+/// One tempo piece, precomputed: frames per tick is `p / q` in lowest terms, anchored at `frame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Piece {
+    /// The piece's first tick, `tᵢ`.
+    start: Ticks,
+    /// `Fᵢ`, the rounded frame of `tᵢ`.
+    frame: Frame,
+    /// `fs · 125 / g`, below 2²⁷.
+    p: u64,
+    /// `mᵢ · 56 / g`, below 2²⁶.
+    q: u64,
+}
+
+/// A tempo and meter map: built (and validated) off the audio thread, then read-only.
+///
+/// # Method
+///
+/// Frames per tick in piece i is `fs · 60 000 / (mᵢ · PPQ) = fs · 125 / (mᵢ · 56)`, stored in lowest terms as
+/// `pᵢ / qᵢ`. [`TempoMap::frame_at`] is `Fᵢ + ⌈(t − tᵢ) · pᵢ / qᵢ⌉`, with each `Fᵢ` precomputed. That is one
+/// ceiling from the piece's anchor, so rounding never accumulates within a piece. Every adjacent piece re-anchors,
+/// including one with an equal tempo, and pieces are never merged.
+///
+/// # Overflow
+///
+/// Within the validated ranges (1 to 768 000 Hz, 1 to 999 bpm, positions up to 2⁵⁰), `p < 2²⁷`, `q < 2²⁶`, and
+/// every frame is below `2⁵⁰ · 12 000 / 7 + 2⁵⁰ < 2⁶¹`. The ceiling is computed as `a · p + ⌈b · p / q⌉` with
+/// `d = a · q + b`. Both terms then fit `u64`, and two native 64-bit divisions suffice on every target, wasm32
+/// included.
+///
+/// # Cost
+///
+/// | Lookup | Cost |
+/// |---|---|
+/// | `frame_at`, `tick_at_or_after` | a binary search over pieces, then two `u64` divisions |
+/// | `next_tempo_change` | a binary search |
+/// | `next_grid` | a binary search over meter changes, then one `i128` division |
+///
+/// None of them allocate, lock or make a syscall.
+///
+/// The map is `Clone + Send + Sync`. To share it, wrap it in an `Arc`; replace it whole when it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TempoMap {
+    /// Hertz, `1 ..= MAX_SAMPLE_RATE`.
+    sample_rate: u32,
+    /// The validated tempo pieces, as given.
+    tempos: Vec<TempoChange>,
+    /// The validated meter changes, as given.
+    meters: Vec<MeterChange>,
+    /// One per tempo piece.
+    pieces: Vec<Piece>,
+    /// `frame_at(MAX_TICKS)`.
+    horizon_frame: Frame,
+}
+
+/// Euclid's gcd.
+const fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// `⌈d · p / q⌉`, computed as `a · p + ⌈b · p / q⌉` with `d = a · q + b`.
+///
+/// With a piece's `p < 2²⁷` and `q < 2²⁶`, `a · p` is at most the result (below 2⁶¹) and `b · p < q · p < 2⁵³`.
+#[inline]
+fn ceil_mul_div(d: u64, p: u64, q: u64) -> u64 {
+    let (a, b) = (d / q, d % q);
+    a * p + (b * p).div_ceil(q)
+}
+
+/// `⌊x · q / p⌋`, computed with the same split. The caller guarantees the result is below 2⁵⁰, so `a · q` fits,
+/// and `b · q < p · q < 2⁵³`.
+#[inline]
+fn floor_mul_div(x: u64, q: u64, p: u64) -> u64 {
+    let (a, b) = (x / p, x % p);
+    a * q + b * q / p
+}
+
+impl TempoMap {
+    /// Validates the tempos and meters and precomputes the pieces. It allocates, so build the map off the audio
+    /// thread.
+    ///
+    /// The rules:
+    /// - The sample rate is in `1 ..= MAX_SAMPLE_RATE`.
+    /// - The tempos are non-empty and the first is at tick 0.
+    /// - Tempo starts are strictly increasing and at most `MAX_TICKS`.
+    /// - Each tempo is in `MIN_MILLI_BPM ..= MAX_MILLI_BPM`.
+    /// - The meters follow the same order and range rules.
+    /// - Each numerator is at least 1, and each denominator is a power of two in `1 ..= MAX_DENOMINATOR`.
+    ///
+    /// The first rule broken is reported.
+    pub fn new(
+        sample_rate: u32,
+        tempos: &[TempoChange],
+        meters: &[MeterChange],
+    ) -> Result<TempoMap, TimeError> {
+        if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
+            return Err(TimeError::SampleRateOutOfRange(sample_rate));
+        }
+        check_tempos(tempos)?;
+        check_meters(meters)?;
+
+        let rate_term = u64::from(sample_rate) * RATE_FACTOR;
+        let mut pieces: Vec<Piece> = Vec::with_capacity(tempos.len());
+        for change in tempos {
+            let frame = match pieces.last() {
+                None => 0,
+                // Fᵢ₊₁ = frame_at(tᵢ₊₁) evaluated with piece i; the starts increase, so the difference is positive.
+                Some(prev) => {
+                    prev.frame + ceil_mul_div((change.at - prev.start) as u64, prev.p, prev.q)
+                }
+            };
+            let tempo_term = u64::from(change.milli_bpm) * TEMPO_FACTOR;
+            let g = gcd(rate_term, tempo_term);
+            pieces.push(Piece {
+                start: change.at,
+                frame,
+                p: rate_term / g,
+                q: tempo_term / g,
+            });
+        }
+
+        let mut map = TempoMap {
+            sample_rate,
+            tempos: tempos.to_vec(),
+            meters: meters.to_vec(),
+            pieces,
+            horizon_frame: 0,
+        };
+        map.horizon_frame = map.eval(MAX_TICKS);
+        Ok(map)
+    }
+
+    /// The tempo pieces the map was built from.
+    #[inline]
+    pub fn tempos(&self) -> &[TempoChange] {
+        &self.tempos
+    }
+
+    /// The meter changes the map was built from.
+    #[inline]
+    pub fn meters(&self) -> &[MeterChange] {
+        &self.meters
+    }
+
+    /// The sample rate in hertz. It is never zero.
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// The first frame at or after tick `tick` sounds: the reference rule.
+    ///
+    /// The rule is `Fᵢ + ⌈(t − tᵢ) · fs · 60 000 / (mᵢ · PPQ)⌉` for `tᵢ ≤ t < tᵢ₊₁`, with `F₀ = 0` and each `Fᵢ₊₁`
+    /// evaluated with piece i.
+    ///
+    /// Tick 0 (and any negative tick) is frame 0. A tick past `MAX_TICKS` saturates to `u64::MAX`. The result never
+    /// decreases. It always rounds up, never to nearest.
+    #[inline]
+    pub fn frame_at(&self, tick: Ticks) -> Frame {
+        if tick <= 0 {
+            return 0;
+        }
+        if tick > MAX_TICKS {
+            return Frame::MAX;
+        }
+        self.eval(tick)
+    }
+
+    /// The reference rule for `0 ≤ tick ≤ MAX_TICKS`.
+    #[inline]
+    fn eval(&self, tick: Ticks) -> Frame {
+        // pieces[0].start == 0 ≤ tick, so the partition point is at least 1.
+        let i = self
+            .pieces
+            .partition_point(|p| p.start <= tick)
+            .saturating_sub(1);
+        let piece = &self.pieces[i];
+        piece.frame + ceil_mul_div((tick - piece.start) as u64, piece.p, piece.q)
+    }
+
+    /// The least tick `t ≥ 0` with `frame_at(t) ≥ frame`.
+    ///
+    /// With [`TempoMap::frame_at`] it forms a Galois connection: `frame_at(t) ≥ f` exactly when
+    /// `t ≥ tick_at_or_after(f)`, for `t ≥ 0`. Past `frame_at(MAX_TICKS)` it returns `MAX_TICKS + 1`, the tick
+    /// where `frame_at` saturates. At slow sample rates, several frames can share one tick.
+    #[inline]
+    pub fn tick_at_or_after(&self, frame: Frame) -> Ticks {
+        if frame == 0 {
+            return 0;
+        }
+        if frame > self.horizon_frame {
+            return MAX_TICKS + 1;
+        }
+        // The last piece anchored below `frame`; F₀ = 0 < frame, so one exists.
+        let i = self
+            .pieces
+            .partition_point(|p| p.frame < frame)
+            .saturating_sub(1);
+        let piece = &self.pieces[i];
+        // ⌈d · p / q⌉ ≥ g ⇔ d · p / q > g − 1 ⇔ d ≥ ⌊(g − 1) · q / p⌋ + 1. The answer lies in this piece, at
+        // most at the next piece's start (whose frame is at least `frame`), or at most `MAX_TICKS` in the last
+        // piece (frame ≤ frame_at(MAX_TICKS)). So it is below 2⁵⁰.
+        let g = frame - piece.frame;
+        let d = floor_mul_div(g - 1, piece.q, piece.p) + 1;
+        piece.start + d as i64
+    }
+
+    /// The least tempo-piece start strictly after `after`.
+    ///
+    /// Every piece start counts, including tick 0 (`next_tempo_change(-1) == Some(0)`) and a start whose tempo
+    /// equals the previous piece's.
+    #[inline]
+    pub fn next_tempo_change(&self, after: Ticks) -> Option<Ticks> {
+        let i = self.pieces.partition_point(|p| p.start <= after);
+        self.pieces.get(i).map(|p| p.start)
+    }
+
+    /// The least boundary of `grid` strictly after `after`.
+    ///
+    /// For a meter change at `c` with step `s` (one beat, one bar, or `n` bars of that meter), the boundaries are
+    /// `c + k · s` for `k ≥ 0`, up to the next meter change. Every meter change is itself a boundary. A negative
+    /// `after` gives 0.
+    ///
+    /// The result is capped at `MAX_TICKS + 1`, matching [`TempoMap::frame_at`]. So `after ≥ MAX_TICKS`, or a step
+    /// beyond the horizon after the last meter change, gives `MAX_TICKS + 1`.
+    #[inline]
+    pub fn next_grid(&self, after: Ticks, grid: Grid) -> Ticks {
+        if after < 0 {
+            return 0;
+        }
+        let j = self
+            .meters
+            .partition_point(|m| m.at <= after)
+            .saturating_sub(1);
+        let meter = self.meters[j];
+        let step = grid_step(meter, grid);
+        let c = i128::from(meter.at);
+        let a = i128::from(after);
+        // after ≥ c; the candidate is at most after + step, well inside i128.
+        let mut next = c + ((a - c) / step + 1) * step;
+        if let Some(change) = self.meters.get(j + 1) {
+            next = next.min(i128::from(change.at));
+        }
+        // At most MAX_TICKS + 1, so it fits i64.
+        next.min(i128::from(MAX_TICKS) + 1) as i64
+    }
+
+    /// The tempo in effect at `tick`, in thousandths of a bpm (the first piece's for a negative tick).
+    #[inline]
+    pub fn milli_bpm_at(&self, tick: Ticks) -> u32 {
+        let i = self
+            .tempos
+            .partition_point(|t| t.at <= tick)
+            .saturating_sub(1);
+        self.tempos[i].milli_bpm
+    }
+
+    /// The meter change in effect at `tick`: the last at or before it (the first for a negative tick).
+    #[inline]
+    pub fn meter_at(&self, tick: Ticks) -> MeterChange {
+        let j = self
+            .meters
+            .partition_point(|m| m.at <= tick)
+            .saturating_sub(1);
+        self.meters[j]
+    }
+}
+
+impl Default for TempoMap {
+    /// 48 kHz, 120 bpm, 4/4: [`crate::Tempo::default`] at the default rate.
+    fn default() -> TempoMap {
+        TempoMap::new(
+            48_000,
+            &[TempoChange::new(0, 120_000)],
+            &[MeterChange::new(0, 4, 4)],
+        )
+        .expect("the default map is valid")
+    }
+}
+
+/// The step of `grid` in ticks for `meter`, a validated meter (so the beat is whole and nonzero).
+#[inline]
+fn grid_step(meter: MeterChange, grid: Grid) -> i128 {
+    let beat = i128::from(4 * PPQ / i64::from(meter.denominator));
+    let bar = beat * i128::from(meter.numerator);
+    match grid {
+        Grid::Beat => beat,
+        Grid::Bar => bar,
+        Grid::Bars(n) => bar * i128::from(n.get()),
+    }
+}
+
+/// The tempo rules of [`TempoMap::new`].
+fn check_tempos(tempos: &[TempoChange]) -> Result<(), TimeError> {
+    let Some(first) = tempos.first() else {
+        return Err(TimeError::NoTempos);
+    };
+    if first.at != 0 {
+        return Err(TimeError::FirstTempoNotAtZero(first.at));
+    }
+    for (index, change) in tempos.iter().enumerate() {
+        if change.at > MAX_TICKS {
+            return Err(TimeError::PositionOutOfRange(change.at));
+        }
+        if index > 0 && change.at <= tempos[index - 1].at {
+            return Err(TimeError::TemposOutOfOrder { index });
+        }
+        if !(MIN_MILLI_BPM..=MAX_MILLI_BPM).contains(&change.milli_bpm) {
+            return Err(TimeError::TempoOutOfRange {
+                index,
+                milli_bpm: change.milli_bpm,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The meter rules of [`TempoMap::new`].
+fn check_meters(meters: &[MeterChange]) -> Result<(), TimeError> {
+    let Some(first) = meters.first() else {
+        return Err(TimeError::NoMeters);
+    };
+    if first.at != 0 {
+        return Err(TimeError::FirstMeterNotAtZero(first.at));
+    }
+    for (index, change) in meters.iter().enumerate() {
+        if change.at > MAX_TICKS {
+            return Err(TimeError::PositionOutOfRange(change.at));
+        }
+        if index > 0 && change.at <= meters[index - 1].at {
+            return Err(TimeError::MetersOutOfOrder { index });
+        }
+        if change.numerator == 0
+            || !change.denominator.is_power_of_two()
+            || change.denominator > MAX_DENOMINATOR
+        {
+            return Err(TimeError::BadMeter {
+                index,
+                numerator: change.numerator,
+                denominator: change.denominator,
+            });
+        }
+    }
+    Ok(())
+}
+
+// ---- errors -----------------------------------------------------------------------------------------------------
+
+/// Why a map, or a conversion, was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TimeError {
+    /// The sample rate is 0 or above `MAX_SAMPLE_RATE`.
+    SampleRateOutOfRange(u32),
+    /// There are no tempo pieces.
+    NoTempos,
+    /// The first tempo piece does not start at tick 0; this is its start.
+    FirstTempoNotAtZero(Ticks),
+    /// A tempo piece does not start after the one before it.
+    TemposOutOfOrder {
+        /// The piece's index.
+        index: usize,
+    },
+    /// A tempo is outside `MIN_MILLI_BPM ..= MAX_MILLI_BPM`.
+    TempoOutOfRange {
+        /// The piece's index.
+        index: usize,
+        /// Its tempo, in thousandths of a bpm.
+        milli_bpm: u32,
+    },
+    /// There are no meter changes.
+    NoMeters,
+    /// The first meter change is not at tick 0; this is its tick.
+    FirstMeterNotAtZero(Ticks),
+    /// A meter change is not after the one before it.
+    MetersOutOfOrder {
+        /// The change's index.
+        index: usize,
+    },
+    /// A meter's numerator is 0, or its denominator is not a power of two up to `MAX_DENOMINATOR`.
+    BadMeter {
+        /// The change's index.
+        index: usize,
+        /// Its numerator.
+        numerator: u16,
+        /// Its denominator.
+        denominator: u16,
+    },
+    /// A position beyond `MAX_TICKS` (or, from [`ppq_to_ticks`], beyond `±MAX_TICKS`, saturated to `i64`).
+    PositionOutOfRange(Ticks),
+    /// A quarter-note position is NaN or infinite.
+    NotFinite,
+}
+
+impl fmt::Display for TimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            TimeError::SampleRateOutOfRange(rate) => {
+                write!(
+                    f,
+                    "sample rate {rate} Hz is outside 1 to {MAX_SAMPLE_RATE} Hz"
+                )
+            }
+            TimeError::NoTempos => write!(f, "a tempo map needs at least one tempo"),
+            TimeError::FirstTempoNotAtZero(at) => {
+                write!(f, "the first tempo starts at tick {at}, not 0")
+            }
+            TimeError::TemposOutOfOrder { index } => {
+                write!(f, "tempo {index} does not start after the tempo before it")
+            }
+            TimeError::TempoOutOfRange { index, milli_bpm } => write!(
+                f,
+                "tempo {index} is {milli_bpm} thousandths of a bpm, outside {MIN_MILLI_BPM} to {MAX_MILLI_BPM}"
+            ),
+            TimeError::NoMeters => write!(f, "a tempo map needs at least one meter"),
+            TimeError::FirstMeterNotAtZero(at) => {
+                write!(f, "the first meter starts at tick {at}, not 0")
+            }
+            TimeError::MetersOutOfOrder { index } => {
+                write!(f, "meter {index} does not start after the meter before it")
+            }
+            TimeError::BadMeter {
+                index,
+                numerator,
+                denominator,
+            } => write!(
+                f,
+                "meter {index} is {numerator}/{denominator}: the numerator must be at least 1 and the \
+                 denominator a power of two up to {MAX_DENOMINATOR}"
+            ),
+            TimeError::PositionOutOfRange(at) => {
+                write!(f, "position {at} is beyond {MAX_TICKS} ticks")
+            }
+            TimeError::NotFinite => write!(f, "a quarter-note position is not finite"),
+        }
+    }
+}
+
+impl std::error::Error for TimeError {}
+
+#[cfg(test)]
+mod tests {
+    //! The private constants.
+    use super::*;
+
+    #[test]
+    fn the_reduced_factors_are_60_000_over_ppq() {
+        assert_eq!(RATE_FACTOR * PPQ as u64, TEMPO_FACTOR * 60_000);
+        assert_eq!(gcd(RATE_FACTOR, TEMPO_FACTOR), 1);
+        assert_eq!(i64::from(PPQ_SCALE), PPQ);
+    }
+}
