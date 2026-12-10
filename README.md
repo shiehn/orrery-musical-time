@@ -35,6 +35,8 @@ and a full DAW engine can all share.
   bits say whether it is playing, looping or recording and which fields are valid, so a plugin host can fill a
   plugin's transport information from it.
 - **`bar_start`**: the last whole bar at or before a position, counted from a meter's origin.
+- **Bars, quarter notes and frames**: `quarters_per_bar`, `frames_per_quarter`, `quarters_to_frames` and `ppq_at`,
+  unrounded and in a stated order of operations, so programs that round their own way still agree bit for bit.
 - **Note chasing offsets**: when playback starts (or loops) in the middle of a note, an instrument has to be sent
   that note again so it sounds. Orrery gives the small offset and end margin at a sample rate that make the chased
   note start cleanly and skip notes about to end.
@@ -63,7 +65,7 @@ default instead of producing NaN.
 
 | Crate | What it holds |
 |---|---|
-| [`orrery-time`](crates/orrery-time/README.md) | `Tempo`, `Transport` (with its `BF_*` flag bits), `bar_start`, `chase_frames`, `TimedMidi`, and integer `Ticks` with `TempoMap`: pure functions and plain data, no dependencies, no unsafe code |
+| [`orrery-time`](crates/orrery-time/README.md) | `Tempo`, `Transport` (with its `BF_*` flag bits), `bar_start`, the bar, quarter-note and frame conversions, `chase_frames`, `TimedMidi`, and integer `Ticks` with `TempoMap`: pure functions and plain data, no dependencies, no unsafe code |
 
 ## Quick start
 

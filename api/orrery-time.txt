@@ -1,5 +1,9 @@
 # The public API of orrery-time (tools/public-api.py; rustdoc JSON format_version 61, target aarch64-apple-darwin).
 # Regenerate: tools/public-api.py gen orrery-time; check: tools/public-api.py check.
+#[must_use] pub fn orrery_time::frames_per_quarter(bpm: f64, sample_rate: f64) -> f64
+#[must_use] pub fn orrery_time::ppq_at(frames: i64, sample_rate: f64, bpm: f64, denominator: u16) -> f64
+#[must_use] pub fn orrery_time::quarters_per_bar(numerator: f64, denominator: f64) -> f64
+#[must_use] pub fn orrery_time::quarters_to_frames(quarters: f64, bpm: f64, sample_rate: f64) -> f64
 #[non_exhaustive] pub enum orrery_time::Grid
 #[non_exhaustive] pub enum orrery_time::TimeError
 #[non_exhaustive] pub struct orrery_time::MeterChange

@@ -24,6 +24,11 @@ Orrery is pre-1.0: a minor release may change the public API. Each such change i
 - **The error type:** `TimeError`.
 - **Constants:** `MAX_TICKS` (2⁵⁰), `MAX_SAMPLE_RATE` (768 000), `MIN_MILLI_BPM` / `MAX_MILLI_BPM` (1 and 999 bpm),
   and `MAX_DENOMINATOR` (1024).
+- **Float musical time, unrounded:** `quarters_per_bar` (now public: `numerator × 4 / denominator`),
+  `frames_per_quarter` (`60 × sample_rate / bpm`), `quarters_to_frames` (`quarters × 60 × sample_rate / bpm`, left to
+  right) and `ppq_at` (a frame's position in quarter notes under one tempo section). Each documents its order of
+  operations and leaves rounding and input checks to the caller. A test holds each equal bit for bit to its stated
+  expression.
 
 ### Behaviour
 

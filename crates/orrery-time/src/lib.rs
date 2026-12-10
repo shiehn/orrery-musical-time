@@ -2,6 +2,9 @@
 //!
 //! - [`Tempo`]: the tempo and meter a clock runs at, and where its bar grid starts.
 //! - [`bar_start`]: the last whole bar at or before a position.
+//! - [`quarters_per_bar`], [`frames_per_quarter`], [`quarters_to_frames`] and [`ppq_at`]: a meter's bar in quarter
+//!   notes, a tempo's quarter note in frames, quarter notes as frames, and a frame's position in quarter notes, each
+//!   unrounded and in a stated order of operations, so callers that round their own way agree bit for bit.
 //! - [`chase_frames`]: the chase's offset and end margin at a sample rate.
 //! - [`TimedMidi`]: a short MIDI event at a frame relative to the loop start.
 //! - [`Transport`]: the transport a block's request line carries, and its block-flag transport bits (`BF_*`).
@@ -76,10 +79,50 @@ fn finite_positive(x: f64) -> bool {
     x.is_finite() && x > 0.0
 }
 
-/// Quarter notes per bar for a meter: `num × 4 / den`.
+/// Quarter notes per bar for a meter: `numerator × 4 / denominator`, in that order (4/4 is 4, 3/4 is 3, 7/8 is 3.5).
+///
+/// Unchecked: a zero or non-finite input gives what the expression gives (a zero denominator is infinite).
 #[inline]
-fn quarters_per_bar(numerator: f64, denominator: f64) -> f64 {
+#[must_use]
+pub fn quarters_per_bar(numerator: f64, denominator: f64) -> f64 {
     numerator * 4.0 / denominator
+}
+
+/// Frames per quarter note at `bpm` quarter notes per minute: `60 × sample_rate / bpm`, in that order
+/// (24,000 at 120 bpm and 48 kHz).
+///
+/// Unchecked and unrounded: the caller guards the tempo (a zero tempo gives infinity) and rounds as it needs.
+#[inline]
+#[must_use]
+pub fn frames_per_quarter(bpm: f64, sample_rate: f64) -> f64 {
+    60.0 * sample_rate / bpm
+}
+
+/// `quarters` quarter notes as frames at `bpm` and `sample_rate`: `quarters × 60 × sample_rate / bpm`, evaluated left
+/// to right. This is not `quarters × frames_per_quarter(bpm, sample_rate)`, which rounds once more and can differ in
+/// the last bit.
+///
+/// Unchecked and unrounded: the caller guards the tempo and rounds as it needs.
+#[inline]
+#[must_use]
+pub fn quarters_to_frames(quarters: f64, bpm: f64, sample_rate: f64) -> f64 {
+    quarters * 60.0 * sample_rate / bpm
+}
+
+/// The position in quarter notes of frame `frames` under one tempo section from frame 0, whose beat is the meter's
+/// `denominator` note: with `t = frames / sample_rate` seconds and `beats per second = 1 / (240 / (bpm × denominator))`,
+/// it is `0 + 4 × ((t − 0) × beats per second) / denominator`, in that order. A frame before 0 gives a negative position;
+/// a position of zero is `+0.0`. A `denominator` of 0 is taken as 1.
+///
+/// Unchecked: the caller guards the rate and tempo.
+#[inline]
+#[must_use]
+pub fn ppq_at(frames: i64, sample_rate: f64, bpm: f64, denominator: u16) -> f64 {
+    let den = f64::from(denominator.max(1));
+    let t = frames as f64 / sample_rate;
+    let beats_per_second = 1.0 / (240.0 / (bpm * den));
+    let beats = (t - 0.0) * beats_per_second;
+    0.0 + 4.0 * beats / den
 }
 
 /// What the request line's transport needs from the graph beyond frames (the bridge layout's request line).

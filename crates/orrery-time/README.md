@@ -26,6 +26,10 @@ the whole of Orrery today.
   starts after frame 0. A looping clock wraps the position the way a DAW's play head jumps back at the loop end.
 - `bar_start`: the last whole bar at or before a position, counted from a meter's origin. With origin 0 it is
   `floor(ppq / bar) * bar`, bit for bit.
+- `quarters_per_bar`, `frames_per_quarter`, `quarters_to_frames` and `ppq_at`: a meter's bar in quarter notes
+  (`numerator * 4 / denominator`), a quarter note in frames (`60 * rate / bpm`), quarter notes as frames
+  (`quarters * 60 * rate / bpm`), and a frame's position in quarter notes. Each is unrounded and states its order of
+  operations, so programs that round their own way (to nearest, ties away; or half up) agree with each other bit for bit.
 - `chase_frames`: when playback starts or loops in the middle of a note, an instrument is sent that note again.
   This gives the small start offset and the end margin, in frames at a sample rate (5 and 4 frames at 48 kHz), that
   make the chased note start cleanly and skip notes about to end.
